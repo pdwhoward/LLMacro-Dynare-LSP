@@ -11,77 +11,34 @@ adds Dynare's numerical classification consistently to CLI, LSP, and MCP users.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 DEFAULT_QZ_ZERO_THRESHOLD = 1e-6
 DEFAULT_BOUNDARY_TOL = 1e-5
 
 
 def _qz_evidence(
-    model,
-    ss_values: Dict[str, float],
+    result,
     *,
     unit_root_tol: float,
     qz_zero_threshold: float,
     boundary_tol: float,
 ) -> Optional[Tuple[bool, float, List[complex]]]:
-    """Return (singular_0_over_0, qz_criterium, near-boundary roots)."""
+    """Return (singular_0_over_0, qz_criterium, near-boundary roots).
+
+    Reads the ordered QZ pairs the BK check already computed (for a model
+    with leads/lags beyond one period, those of its auxiliary-variable
+    form), so the Jacobian and QZ decomposition run once per check.
+    ``None`` when the check stopped before the decomposition.
+    """
+    pairs = getattr(result, "qz_pairs", None)
+    if pairs is None:
+        return None
     try:
         import numpy as np
 
-        from . import bk_check as bk
-
-        model = bk._unique_endogenous_model(model)
-        timing = bk._extract_variable_timing(model)
-        endo_names = [item.name for item in model.endogenous]
-        n_endo = len(endo_names)
-        real_eqs = model.dynamic_model_equations()
-        if n_endo == 0 or len(real_eqs) != n_endo:
-            return None
-        if any(bk._EXPECTATION_OPERATOR_RE.search(eq.text) for eq in real_eqs):
-            return None
-        if bk._higher_order_timing_reference(model, timing) is not None:
-            return None
-        if bk._unresolved_timed_builtin_constant(model) is not None:
-            return None
-
-        forward = {
-            name
-            for name, offsets in timing.items()
-            if any(offset > 0 for offset in offsets)
-        }
-        predetermined = {
-            name
-            for name, offsets in timing.items()
-            if any(offset < 0 for offset in offsets)
-        }
-        forward_indices = [i for i, name in enumerate(endo_names) if name in forward]
-        predetermined_indices = [
-            i for i, name in enumerate(endo_names) if name in predetermined
-        ]
-        static_indices = [
-            i
-            for i, name in enumerate(endo_names)
-            if name not in forward and name not in predetermined
-        ]
-
-        f_yp, f_y0, f_ym = bk._compute_jacobian(model, ss_values)
-        linearization = np.hstack([f_yp, f_y0, f_ym])
-        if int(np.linalg.matrix_rank(linearization)) < n_endo:
-            return None
-        a, b = bk._form_minimal_dynamic_pencil(
-            f_yp,
-            f_y0,
-            f_ym,
-            predetermined_indices,
-            forward_indices,
-            static_indices,
-        )
+        alpha, beta = pairs
         qz_criterium = 1.0 + unit_root_tol
-        max_dim = bk._max_pencil_dimension()
-        if max_dim > 0 and a.shape[0] > max_dim:
-            return None
-        alpha, beta, _w, _sdim = bk.dynare_ordered_qz(a, b, qz_criterium)
 
         # mjdgges: any(abs(alpha_r) <= zhreshold & abs(beta) <= zhreshold)
         singular = any(
@@ -137,8 +94,7 @@ def install() -> None:
             _allow_auxiliary_transform=_allow_auxiliary_transform,
         )
         evidence = _qz_evidence(
-            model,
-            ss_values,
+            result,
             unit_root_tol=unit_root_tol,
             qz_zero_threshold=qz_zero_threshold,
             boundary_tol=boundary_tol,

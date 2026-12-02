@@ -45,6 +45,40 @@ def _is_executable(path: str) -> bool:
     return os.access(candidate, os.X_OK)
 
 
+def _matlab_runtimes() -> tuple[dict[str, Any], dict[str, Any]]:
+    """MATLAB and Dynare discovery with the same rules the MATLAB runner uses.
+
+    ``DYNARE_LSP_DYNARE`` may name the Dynare install root or its ``matlab/``
+    directory, and standard install locations are probed when nothing is
+    configured, exactly as :func:`matlab_runner.find_dynare` does.
+    """
+    from .matlab_runner import find_dynare, find_matlab
+    configured_matlab = os.environ.get("DYNARE_LSP_MATLAB")
+    on_path = shutil.which("matlab")
+    matlab = find_matlab()
+    if matlab is not None and not _is_executable(matlab):
+        matlab = None
+    if configured_matlab:
+        matlab_source = "DYNARE_LSP_MATLAB"
+    elif matlab is not None and matlab != on_path:
+        matlab_source = "install_location"
+    else:
+        matlab_source = "PATH"
+    matlab_info = {"status": "discoverable" if matlab else "configured_missing" if configured_matlab else "not_found",
+                   "path": matlab or configured_matlab or on_path, "source": matlab_source, "launch_test": "not_run"}
+    configured_dynare = os.environ.get("DYNARE_LSP_DYNARE")
+    dynare = find_dynare()
+    if configured_dynare:
+        dynare_status = "configured" if dynare else "configured_missing"
+        dynare_source = "DYNARE_LSP_DYNARE"
+    else:
+        dynare_status = "discoverable" if dynare else "not_configured"
+        dynare_source = "install_location" if dynare else "DYNARE_LSP_DYNARE"
+    dynare_info = {"status": dynare_status, "path": dynare or configured_dynare,
+                   "source": dynare_source, "launch_test": "not_run"}
+    return matlab_info, dynare_info
+
+
 def dynare_environment(include_paths: bool = False) -> dict[str, Any]:
     """Discover interpreter, optional dependencies, and runtime configuration.
 
@@ -58,16 +92,10 @@ def dynare_environment(include_paths: bool = False) -> dict[str, Any]:
     from . import __version__
     dependencies = {module: _dependency(module, distribution) for module, distribution in _DEPENDENCIES}
     pp = _preprocessor()
-    configured_matlab = os.environ.get("DYNARE_LSP_MATLAB")
-    matlab = configured_matlab or shutil.which("matlab")
-    matlab_found = bool(matlab and _is_executable(matlab))
-    dynare = os.environ.get("DYNARE_LSP_DYNARE")
-    dynare_found = bool(dynare and (Path(dynare) / "dynare.m").is_file())
-    runtimes = {"preprocessor": pp,
-                "matlab": {"status": "discoverable" if matlab_found else "configured_missing" if configured_matlab else "not_found",
-                           "path": matlab, "source": "DYNARE_LSP_MATLAB" if configured_matlab else "PATH", "launch_test": "not_run"},
-                "dynare_matlab_directory": {"status": "configured" if dynare_found else "configured_missing" if dynare else "not_configured",
-                                            "path": dynare, "source": "DYNARE_LSP_DYNARE", "launch_test": "not_run"}}
+    matlab_info, dynare_info = _matlab_runtimes()
+    matlab_found = matlab_info["status"] == "discoverable"
+    dynare_found = dynare_info["status"] in {"configured", "discoverable"}
+    runtimes = {"preprocessor": pp, "matlab": matlab_info, "dynare_matlab_directory": dynare_info}
     if not include_paths:
         for value in runtimes.values():
             value["path"] = None

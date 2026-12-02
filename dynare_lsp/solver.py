@@ -587,6 +587,51 @@ def _eval_all(
     return residuals
 
 
+def _unused_identifier(base: str, used: set) -> str:
+    """Return ``base`` (or ``base`` plus a counter) not present in ``used``."""
+    name = base
+    n = 0
+    while name in used:
+        n += 1
+        name = f"{base}{n}"
+    return name
+
+
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _order_locals_by_dependency(
+    locals_list: List[_PrepLocal],
+) -> Optional[List[_PrepLocal]]:
+    """Order ``#`` model-local definitions so each follows the locals it uses.
+
+    A stable topological sort: declaration order is kept wherever the
+    dependencies allow.  Returns ``None`` on a dependency cycle (including a
+    self-reference) or a duplicated name; the caller then uses the
+    per-equation loop, which resolves locals iteratively.
+    """
+    by_name = {loc.escaped_name: loc for loc in locals_list}
+    if len(by_name) != len(locals_list):
+        return None
+    deps = {
+        loc.escaped_name: {
+            ref for ref in _IDENT_RE.findall(loc.expr_str) if ref in by_name
+        }
+        for loc in locals_list
+    }
+    ordered: List[_PrepLocal] = []
+    placed: set = set()
+    remaining = list(locals_list)
+    while remaining:
+        ready = [loc for loc in remaining if deps[loc.escaped_name] <= placed]
+        if not ready:
+            return None
+        ordered.extend(ready)
+        placed.update(loc.escaped_name for loc in ready)
+        remaining = [loc for loc in remaining if loc.escaped_name not in placed]
+    return ordered
+
+
 def _build_compiled_residual_fn(
     equations: List[_PrepEq], locals_list: List[_PrepLocal],
     var_names: List[str], params: Dict[str, float], exogenous: set,
@@ -612,13 +657,31 @@ def _build_compiled_residual_fn(
         g[exo] = val
         g[_escape_reserved(exo)] = val
 
-    lines = ["def _F(x):"]
+    # The unknown vector and the float() helper get names that no Dynare
+    # symbol takes here: ``x`` and ``float`` are legal (and common) Dynare
+    # identifiers, and binding them inside the generated function would
+    # shadow a parameter or exogenous ``x`` or clobber the vector (DYN-157).
+    used_names = (
+        set(g)
+        | {_escape_reserved(n) for n in var_names}
+        | {loc.escaped_name for loc in locals_list}
+    )
+    vec_name = _unused_identifier("__lsp_x__", used_names)
+    float_name = _unused_identifier("__lsp_float__", used_names | {vec_name})
+    g[float_name] = float
+
+    ordered_locals = _order_locals_by_dependency(locals_list)
+    if ordered_locals is None:
+        return None
+
+    lines = [f"def _F({vec_name}):"]
     for i, name in enumerate(var_names):
         # float() so a negative base to a fractional power yields a Python
         # complex (handled by the fallback) exactly as the loop does -- not a
         # NumPy nan -- keeping the two paths bit-for-bit equivalent.
-        lines.append(f"    {_escape_reserved(name)} = float(x[{i}])")
-    for loc in locals_list:
+        lines.append(
+            f"    {_escape_reserved(name)} = {float_name}({vec_name}[{i}])")
+    for loc in ordered_locals:
         lines.append(f"    {loc.escaped_name} = {loc.expr_str}")
     lhs_terms: List[str] = []
     rhs_terms: List[str] = []

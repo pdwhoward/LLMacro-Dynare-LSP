@@ -144,6 +144,26 @@ def register_profile(server, profile: str, modules, annotations_type, *,
 DEFAULT_MAX_CALL_SECONDS = 120
 
 
+# STD_INPUT_HANDLE is (DWORD)-10.
+_STD_INPUT_HANDLE = 0xFFFFFFF6
+
+
+def _win32_set_std_handle():
+    """``kernel32.SetStdHandle`` with explicit DWORD/HANDLE argument types.
+
+    Without ``argtypes`` ctypes passes Python ints as 32-bit C ints, which
+    can truncate or reject a 64-bit Windows HANDLE. A private ``WinDLL``
+    keeps these prototypes off the shared ``ctypes.windll`` function object.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    function = ctypes.WinDLL("kernel32", use_last_error=True).SetStdHandle  # type: ignore[attr-defined]
+    function.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    function.restype = wintypes.BOOL
+    return function
+
+
 def detach_process_stdin() -> None:
     """Serve the stdio transport from a private stdin duplicate; children get NUL.
 
@@ -168,11 +188,10 @@ def detach_process_stdin() -> None:
     finally:
         os.close(null)
     if os.name == "nt":
-        import ctypes
         import msvcrt
 
         # os.dup2 does not always update the Win32 standard handle table.
-        ctypes.windll.kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(0))  # STD_INPUT_HANDLE
+        _win32_set_std_handle()(_STD_INPUT_HANDLE, msvcrt.get_osfhandle(0))
     sys.stdin = open(private, "r", encoding="utf-8", errors="strict", closefd=True)
 
 

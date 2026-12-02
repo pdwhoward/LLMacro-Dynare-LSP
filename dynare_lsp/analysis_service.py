@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, Callable
 
 from .steady_state import DYNARE_SOLVE_TOLF
 
@@ -178,6 +178,11 @@ def snapshot(file_content: str, active_file: str = "model.mod", files: dict[str,
 
 
 _STATIC_INCLUDE = re.compile(r'^([ \t]*@#\s*include\s*)["\']([^"\'\r\n]+)["\'][ \t]*(?=\r?$)', re.MULTILINE)
+# Any ``@#include`` (not ``@#includepath``): group 2 is a quoted literal,
+# group 3 any other argument (a macro expression).
+_ANY_INCLUDE = re.compile(
+    r'^([ \t]*@#[ \t]*include(?![A-Za-z0-9_])[ \t]*)'
+    r'(?:["\']([^"\'\r\n]+)["\']|(\S.*?))[ \t]*(?=\r?$)', re.MULTILINE)
 _MACRO_DIRECTIVE = re.compile(r"(?:^|(?<=[\r\n]))[ \t]*@#\s*([A-Za-z_]\w*)")
 # NUL and other C0/DEL controls (tab, LF, VT, FF and CR are whitespace) make
 # the bundled preprocessor stall until its timeout; reject them up front.
@@ -193,7 +198,7 @@ def _macro_scan(content: str) -> str:
     return " " + scan[1:] if scan.startswith("\ufeff") else scan
 
 
-def dynamic_macro_io(content: str) -> str | None:
+def dynamic_macro_io(content: str, line_active: Callable[[int], bool] | None = None) -> str | None:
     """Name the first macro directive whose file IO is not statically known.
 
     ``@#define``, ``@#if``/``@#ifdef``/``@#ifndef``, ``@#for``, ``@#echo``,
@@ -201,16 +206,38 @@ def dynamic_macro_io(content: str) -> str | None:
     are safe. Only ``@#includepath`` and ``@#include`` directives whose
     filename is not a plain string literal (or is macro-expanded with
     ``@{...}``) can reach files outside the frozen snapshot.
+
+    ``line_active`` (zero-based line -> bool) skips directives in macro
+    branches known to be inactive; without it every directive counts.
     """
     scan = _macro_scan(content)
     static = {m.start() for m in _STATIC_INCLUDE.finditer(scan) if "@{" not in m.group(2)}
     for match in _MACRO_DIRECTIVE.finditer(scan):
         name = match.group(1).lower()
+        if name not in {"includepath", "include"}:
+            continue
+        if line_active is not None and not line_active(scan.count("\n", 0, match.start(1))):
+            continue
         if name == "includepath":
             return "@#includepath"
-        if name == "include" and match.start() not in static:
+        if match.start() not in static:
             return "macro-expanded @#include"
     return None
+
+
+def _entry_line_activity(snap: AnalysisSnapshot, content: str) -> Callable[[int], bool] | None:
+    """Macro-branch activity for the entry file, as the include walk sees it.
+
+    The entry file has no parent context, so its own ``@#define``/``@#if``
+    lines decide which branches are inactive; undecidable conditions count as
+    active. Returns ``None`` (treat every line as active) when the parsed
+    entry model does not match the supplied text.
+    """
+    model = snap.root_model
+    line_active = getattr(snap.index, "_line_active", None)
+    if line_active is None or getattr(model, "original_text", None) != content:
+        return None
+    return lambda line: bool(line_active(model, line))
 
 
 def _position(text: str, offset: int) -> tuple[int, int]:
@@ -338,7 +365,8 @@ def _preprocess(snap: AnalysisSnapshot) -> tuple[dict[str, Any], Any]:
     )
     sources = {name: snap.files[name] for name in sorted(reachable)}
     for name, content in sources.items():
-        dynamic = dynamic_macro_io(content)
+        activity = _entry_line_activity(snap, content) if name == snap.entry_file else None
+        dynamic = dynamic_macro_io(content, activity)
         if dynamic:
             return stage("unsupported", reason=f"Dynamic macro IO ({dynamic} in {snap.display_name(name)}) "
                          "requires an explicit external workspace; no untracked dependencies are read."), None
@@ -354,20 +382,29 @@ def _preprocess(snap: AnalysisSnapshot) -> tuple[dict[str, Any], Any]:
         return stage("unavailable", reason="Dynare preprocessor not found."), None
     with tempfile.TemporaryDirectory(prefix="dynare_analysis_") as folder:
         targets = {name: Path(folder) / f"source_{i}.mod" for i, name in enumerate(sources)}
+        # Includes the snapshot walk did not resolve sit in inactive macro
+        # branches (active unresolved ones stopped above as not_run). They
+        # point at a file that never exists inside the private folder, so
+        # the preprocessor skips them in an inactive branch and can never
+        # read outside the snapshot if a branch turns out to be active.
+        unresolved: dict[str, Path] = {}
         for name, content in sources.items():
             mappings = {}
             for directive, resolved, _context in snap.index.resolve_direct_includes(name):
                 mappings[directive.filename] = targets.get(resolved)
 
             def rewrite(match):
-                target = mappings.get(match.group(2))
+                filename = match.group(2)
+                target = mappings.get(filename) if filename is not None else None
                 if target is None:
-                    raise ValueError("Include is not part of the frozen snapshot")
+                    label = filename or match.group(3).strip()
+                    target = unresolved.setdefault(
+                        label, Path(folder) / "unresolved" / f"include_{len(unresolved)}.mod")
                 return f'{match.group(1)}"{target.as_posix()}"'
 
-            # Only replace active include statements, not comments or quoted text.
+            # Only replace include statements, not comments or quoted text.
             scan = _macro_scan(content)
-            edits = [(m.start(), m.end(), rewrite(m)) for m in _STATIC_INCLUDE.finditer(scan)]
+            edits = [(m.start(), m.end(), rewrite(m)) for m in _ANY_INCLUDE.finditer(scan)]
             for start, end, replacement in reversed(edits):
                 content = content[:start] + replacement + content[end:]
             targets[name].write_text(content, encoding="utf-8", newline="")
@@ -376,7 +413,7 @@ def _preprocess(snap: AnalysisSnapshot) -> tuple[dict[str, Any], Any]:
         run_preprocessor = getattr(preprocessor, "run_preprocessor")
         result = run_preprocessor(text, executable, source_dir=folder, timeout=30, use_cache=False)
         # Relabel before reconciliation so no private path reaches any stage.
-        _relabel_preprocessor_output(snap, result, folder, targets)
+        _relabel_preprocessor_output(snap, result, folder, {**targets, **unresolved})
     # P000 alone means the preprocessor never produced a verdict (spawn
     # failure or timeout). A non-zero exit from a run that happened is a
     # rejection, even when its message could not be located.

@@ -31,6 +31,7 @@ from .steady_state import (
     _split_equation,
     _strip_equation_tags,
     _unique_endogenous_model,
+    _validate_ast,
 )
 
 if TYPE_CHECKING:
@@ -81,6 +82,12 @@ class BKResult:
     message: str
     forward_variables: List[str] = field(default_factory=list)
     predetermined_variables: List[str] = field(default_factory=list)
+    # The ordered QZ ``(alpha, beta)`` pairs behind the verdict, when the
+    # decomposition ran, so callers can classify roots without recomputing
+    # the Jacobian and QZ (bk_qz_compat uses them for W072/I072).
+    qz_pairs: Optional[Tuple[Any, Any]] = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1008,34 +1015,28 @@ def _compute_jacobian(
     # _safe_eval_expr (which calls _validate_ast + ast.parse on every call).
     # The expressions were already AST-validated during _prepare_bk_expression /
     # _escape_expr; we re-validate once here and fall back to _safe_eval_expr
-    # for any expression that cannot be compiled.
+    # (which validates again and rejects) for any expression that fails the
+    # check or cannot be compiled.
+    def _compile_checked(expr: str, label: str) -> Optional[CodeType]:
+        normalized = _normalize_numeric_expr(expr)
+        if not _validate_ast(normalized):
+            return None
+        try:
+            return compile(normalized, label, "eval")
+        except Exception:
+            return None
+
     _compiled_lhs: List[Optional[CodeType]] = []
     _compiled_rhs: List[Optional[CodeType]] = []
     for lhs, rhs in prepared_equations:
-        try:
-            _compiled_lhs.append(
-                compile(_normalize_numeric_expr(lhs), "<bk-lhs>", "eval"),
-            )
-        except Exception:
-            _compiled_lhs.append(None)
-        if rhs is not None:
-            try:
-                _compiled_rhs.append(
-                    compile(_normalize_numeric_expr(rhs), "<bk-rhs>", "eval"),
-                )
-            except Exception:
-                _compiled_rhs.append(None)
-        else:
-            _compiled_rhs.append(None)
+        _compiled_lhs.append(_compile_checked(lhs, "<bk-lhs>"))
+        _compiled_rhs.append(
+            _compile_checked(rhs, "<bk-rhs>") if rhs is not None else None,
+        )
 
-    _compiled_local_exprs: List[Optional[CodeType]] = []
-    for _lname, lexpr in local_var_defs:
-        try:
-            _compiled_local_exprs.append(
-                compile(_normalize_numeric_expr(lexpr), "<bk-local>", "eval"),
-            )
-        except Exception:
-            _compiled_local_exprs.append(None)
+    _compiled_local_exprs: List[Optional[CodeType]] = [
+        _compile_checked(lexpr, "<bk-local>") for _lname, lexpr in local_var_defs
+    ]
 
     _NO_BUILTINS: dict = {"__builtins__": {}}
 
@@ -1538,7 +1539,9 @@ def check_blanchard_kahn(
             if transformed is not None:
                 transformed_model, transformed_ss = transformed
                 if _higher_order_timing_reference(transformed_model) is None:
-                    _result = check_blanchard_kahn(
+                    # Call the undecorated check: wrappers installed on the
+                    # public name (bk_qz_compat) run once, on the outer call.
+                    _result = _core_check_blanchard_kahn(
                         transformed_model,
                         transformed_ss,
                         unit_root_tol,
@@ -1700,6 +1703,7 @@ def check_blanchard_kahn(
             message=f"Blanchard-Kahn check skipped: {e}.",
             forward_variables=forward_vars,
             predetermined_variables=predetermined_vars,
+            qz_pairs=(alpha, beta),
         )
     n_unstable = int(len(alpha) - sdim)
 
@@ -1763,7 +1767,13 @@ def check_blanchard_kahn(
         message=message,
         forward_variables=forward_vars,
         predetermined_variables=predetermined_vars,
+        qz_pairs=(alpha, beta),
     )
+
+
+# The check as defined here, before any runtime wrapper replaces the public
+# name; the auxiliary-variable recursion uses it.
+_core_check_blanchard_kahn = check_blanchard_kahn
 
 
 # ---------------------------------------------------------------------------

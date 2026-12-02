@@ -4,6 +4,34 @@ All notable user-facing changes to the Dynare LSP (Python package, VS Code
 extension, and Claude Code plugin) are recorded here. Versions follow the
 shared package/extension/plugin version.
 
+## 0.5.2 - 2026-12
+
+### Fixed
+
+- **Steady state with a symbol named `x`.** The compiled steady-state
+  residual no longer shadows a parameter, exogenous or endogenous variable
+  named `x` (or `float`); such models solved the wrong equations or fell back
+  to the slow path. `#` model-local definitions are evaluated in dependency
+  order.
+- **Conditional includes in the analysis report.** `@#include` and
+  `@#includepath` lines inside inactive `@#if`/`@#ifdef` branches no longer
+  fail the report's preprocessor stage.
+- **Identification through model-locals.** Parameters that enter only
+  through `#` model-local definitions now take part in the W080/W081
+  identification check.
+- **Preprocessor and runtime discovery.** On Linux and macOS the bundled
+  Windows preprocessor is no longer picked ahead of a working install. The
+  analysis report, preflight and environment commands honor
+  `dynare.preprocessorPath`. `dynare_environment` finds MATLAB and Dynare the
+  way the MATLAB runner does, including a Dynare install root in
+  `DYNARE_LSP_DYNARE`.
+- **Blanchard-Kahn evidence.** The Dynare QZ-threshold check reuses the BK
+  decomposition instead of repeating it, and now covers models with leads or
+  lags beyond one period (W072/I072).
+- **Robustness.** The analysis report cache no longer keeps a report for a
+  document closed mid-analysis; the Windows MCP stdin redirection passes
+  64-bit handles intact.
+
 ## 0.5.1 - 2026-10
 
 Diagnostics now point at the cause of an error and report every error that

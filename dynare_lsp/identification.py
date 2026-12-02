@@ -120,11 +120,7 @@ def check_identification_with_status(
     # block) have no first-order structural effect by construction and are
     # identified from data, not model structure -- flagging them would be noise
     # and overlaps the unused-parameter check (W022).
-    from .diagnostics import _extract_references
-    declared = model.all_declared_names()
-    model_referenced: set = set()
-    for equation in model.dynamic_model_equations():
-        model_referenced.update(_extract_references(equation.text, declared))
+    model_referenced = _model_referenced_names(model)
     parameter_names = [name for name in parameter_names if name in model_referenced]
     if not parameter_names:
         return [], STATUS_SKIPPED
@@ -217,6 +213,41 @@ def check_identification_with_status(
         diagnostics.append(_make_collinearity_diagnostic(model, group))
 
     return diagnostics, STATUS_OK
+
+
+def _model_referenced_names(model: ParsedModel) -> set:
+    """Names the dynamic model equations use, directly or through ``#`` locals.
+
+    A parameter that enters only through a model-local definition
+    (``# k = a + b;``) still moves the residuals and Jacobian, so it belongs
+    in the identification check.  Locals no equation reaches add nothing.
+    """
+    from .diagnostics import _extract_references
+    from .steady_state import _LOCAL_VAR_DEF
+
+    declared = model.all_declared_names()
+    local_refs: Dict[str, List[str]] = {}
+    for equation in model.model_equations:
+        match = _LOCAL_VAR_DEF.match(equation.text)
+        if match and match.group(1) not in declared:
+            local_refs.setdefault(match.group(1), []).extend(
+                _extract_references(match.group(2), declared))
+
+    referenced: set = set()
+    for equation in model.dynamic_model_equations():
+        referenced.update(_extract_references(equation.text, declared))
+    pending = [name for name in referenced if name in local_refs]
+    seen_locals: set = set()
+    while pending:
+        name = pending.pop()
+        if name in seen_locals:
+            continue
+        seen_locals.add(name)
+        for ref in local_refs[name]:
+            referenced.add(ref)
+            if ref in local_refs and ref not in seen_locals:
+                pending.append(ref)
+    return referenced
 
 
 def _is_known_numeric(value: object) -> bool:

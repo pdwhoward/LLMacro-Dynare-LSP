@@ -10,6 +10,7 @@ import functools
 import importlib
 import inspect
 import json
+import threading
 from pathlib import Path
 from pkgutil import iter_modules
 from typing import Any
@@ -73,6 +74,11 @@ def _buffers(core, uri: str) -> tuple[str, dict[str, str]]:
 def register_lsp(core):
     from .analysis_service import json_safe
     cache: dict[str, dict[str, Any]] = {}
+    # Reports are computed in worker threads while didClose drops entries on
+    # the server thread. A per-URI close count lets a report that finishes
+    # after its document closed skip the cache instead of re-inserting it.
+    cache_lock = threading.Lock()
+    closes: dict[str, int] = {}
 
     def invoke(function, args):
         values = _arguments(args)
@@ -91,6 +97,8 @@ def register_lsp(core):
             values["active_file"] = uri
         if "files" in signature:
             values["files"] = buffers
+        with cache_lock:
+            closes_before = closes.get(uri, 0)
         # Compare all participating editor/index buffers after computation.
         result = function(**values)
         current_content, current_buffers = _buffers(core, uri)
@@ -100,15 +108,20 @@ def register_lsp(core):
             if not fresh:
                 result["checks_passed"] = False
         if function.__name__ == "dynare_analysis_report" and fresh:
-            cache[uri] = {"buffers": buffers, "report": result}
+            with cache_lock:
+                if closes.get(uri, 0) == closes_before:
+                    cache[uri] = {"buffers": buffers, "report": result}
         return json_safe(result)
 
     def register(module):
         @core.server.command(module.COMMAND)
         @core.server.thread()
         def command(*args):
+            from .preprocessor import session_preprocessor_path
             try:
-                return invoke(module.TOOL, args)
+                # Honor dynare.preprocessorPath exactly as pushed diagnostics do.
+                with session_preprocessor_path(getattr(core, "_preprocessor_path", None)):
+                    return invoke(module.TOOL, args)
             except Exception as exc:
                 return {"success": False, "error": type(exc).__name__, "message": str(exc)}
         return command
@@ -126,7 +139,8 @@ def register_lsp(core):
         uri = request.get("uri")
         if not isinstance(uri, str):
             raise ValueError("uri must be a string")
-        prior = cache.get(uri)
+        with cache_lock:
+            prior = cache.get(uri)
         if prior is None:
             return {"freshness": "not_run", "stages": {}}
         try:
@@ -148,5 +162,7 @@ def register_lsp(core):
 
     from . import runtime_dispatch
     def drop_cached_report(uri: str) -> None:
-        cache.pop(uri, None)
+        with cache_lock:
+            cache.pop(uri, None)
+            closes[uri] = closes.get(uri, 0) + 1
     runtime_dispatch.document_close_callbacks.append(drop_cached_report)

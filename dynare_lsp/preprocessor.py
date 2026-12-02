@@ -16,9 +16,11 @@ import signal
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 from .parser import (
     Position,
@@ -79,10 +81,17 @@ def _is_executable_file(path: str) -> bool:
 def _bundled_preprocessor() -> Optional[str]:
     """Return the dynare-preprocessor binary bundled inside this package, if any."""
     bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
-    for name in ("dynare-preprocessor.exe", "dynare-preprocessor"):
-        candidate = os.path.join(bin_dir, name)
-        if _is_executable_file(candidate):
-            return candidate
+    # Only the binary for this OS: a bundled Windows .exe can look executable
+    # on WSL, NTFS/SMB mounts or unpacked wheels and then fails with an exec
+    # format error, ahead of a working POSIX install on PATH (DYN-160).
+    name = (
+        "dynare-preprocessor.exe"
+        if platform.system() == "Windows"
+        else "dynare-preprocessor"
+    )
+    candidate = os.path.join(bin_dir, name)
+    if _is_executable_file(candidate):
+        return candidate
     return None
 
 
@@ -117,11 +126,31 @@ def dynare_versioned_install_roots(parent: str) -> List[str]:
     return [os.path.join(parent, entry) for entry in entries]
 
 
+# The editor's ``dynare.preprocessorPath`` for the request being served. The
+# language server sets it around analysis commands so tools that call
+# ``find_preprocessor()`` without arguments (analysis report, preflight,
+# environment) honor the same setting as pushed diagnostics (DYN-160).
+_SESSION_PREPROCESSOR_PATH: ContextVar[Optional[str]] = ContextVar(
+    "dynare_session_preprocessor_path", default=None,
+)
+
+
+@contextmanager
+def session_preprocessor_path(path: Optional[str]) -> Iterator[None]:
+    """Use *path* as the configured preprocessor inside this context."""
+    token = _SESSION_PREPROCESSOR_PATH.set(path or None)
+    try:
+        yield
+    finally:
+        _SESSION_PREPROCESSOR_PATH.reset(token)
+
+
 def find_preprocessor(configured_path: Optional[str] = None) -> Optional[str]:
     """Find the dynare-preprocessor binary.
 
     Search order:
-      1. Explicit configured_path (from VS Code setting)
+      1. Explicit configured_path (from VS Code setting; when omitted, the
+         setting installed by :func:`session_preprocessor_path`)
       2. DYNARE_PREPROCESSOR environment variable
       3. Bundled copy shipped inside this package (dynare_lsp/bin/)
       4. PATH via shutil.which
@@ -132,6 +161,7 @@ def find_preprocessor(configured_path: Optional[str] = None) -> Optional[str]:
     explicitly via the setting or the environment variable.
     """
     # 1. Explicit path
+    configured_path = configured_path or _SESSION_PREPROCESSOR_PATH.get()
     if configured_path and _is_executable_file(configured_path):
         return configured_path
 
