@@ -131,7 +131,8 @@ def dynare_versioned_install_roots(parent: str) -> List[str]:
 # ``find_preprocessor()`` without arguments (analysis report, preflight,
 # environment) honor the same setting as pushed diagnostics (DYN-160).
 _SESSION_PREPROCESSOR_PATH: ContextVar[Optional[str]] = ContextVar(
-    "dynare_session_preprocessor_path", default=None,
+    "dynare_session_preprocessor_path",
+    default=None,
 )
 
 
@@ -1447,8 +1448,11 @@ _PREPROCESSOR_AUTHORITATIVE_CODES = frozenset(
 # additionally suppressed upstream (run_diagnostics) for OccBin, optimal-policy,
 # and macro-template/branch models, so when it reaches here our static count is
 # faithful and a surviving E010 is a true "this model is non-square; Dynare will
-# fail at solve time" signal, not a parser false positive.
-_SURVIVES_PREPROCESSOR_SUCCESS = frozenset({"E010"})
+# fail at solve time" signal, not a parser false positive. A duplicated equation
+# (E050) is the usual cause of that imbalance, and the preprocessor accepts it
+# for the same reason; keeping E050 names the line to remove instead of leaving
+# only the count (it fires on none of the 219 clean database models).
+_SURVIVES_PREPROCESSOR_SUCCESS = frozenset({"E010", "E050"})
 
 _DECLARED_TWICE = re.compile(r"Symbol\s+(\w+)\s+declared twice", re.IGNORECASE)
 
@@ -1510,9 +1514,9 @@ def reconcile_diagnostics(
       diagnostics are dropped, keeping only value-add (warnings, hints,
       steady-state, Blanchard-Kahn) plus any preprocessor warnings.  The one
       exception is ``_SURVIVES_PREPROCESSOR_SUCCESS`` (equation-count balance,
-      E010): the preprocessor accepts non-square models and only Dynare's
-      solve/``check`` stage rejects them, so that ERROR is a true positive even
-      on success.
+      E010, and duplicate equations, E050): the preprocessor accepts non-square
+      models and only Dynare's solve/``check`` stage rejects them, so those
+      ERRORs are true positives even on success.
     * If it REJECTS the model, its precise parse/declaration errors supersede
       our structural-class diagnostics.
 

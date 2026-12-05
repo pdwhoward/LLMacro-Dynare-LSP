@@ -3873,6 +3873,7 @@ def _check_merged_equations(model: ParsedModel) -> List[Diagnostic]:
 
             # Build auto-fix: insert semicolon before the second equation
             fix = None
+            semicolon_line: Optional[int] = None
             source_start = _position_to_offset(model.text, eq.range.start)
             source_end = _position_to_offset(model.text, eq.range.end)
             source_segment = model.text[source_start:source_end]
@@ -3901,7 +3902,17 @@ def _check_merged_equations(model: ParsedModel) -> List[Diagnostic]:
                 while k > 0 and re.match(r"[A-Za-z0-9_]", masked_segment[k - 1]):
                     k -= 1
                 candidate = masked_segment[k:ident_end]
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate):
+                is_identifier = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate))
+                # When the second equation starts on its own line, its
+                # left-hand side may be an expression (``gammax*k = ...``):
+                # start the split at the first code character of that line,
+                # not at the identifier right before the second "=".
+                lhs_line_start = masked_segment.rfind("\n", 0, k) + 1
+                lhs_text = masked_segment[lhs_line_start:ident_end]
+                if is_identifier and eq_positions[0] < lhs_line_start:
+                    k = lhs_line_start + (len(lhs_text) - len(lhs_text.lstrip()))
+                    candidate = " ".join(source_segment[k:ident_end].split())
+                if is_identifier:
                     split_var = candidate
                     split_offset = source_start + k
                     split_pos = _offset_to_position_local(model.text, split_offset)
@@ -3911,17 +3922,19 @@ def _check_merged_equations(model: ParsedModel) -> List[Diagnostic]:
                         # Second equation starts on its own line; insert
                         # the missing semicolon at the end of the previous
                         # CODE line — skipping blank/comment-only separator
-                        # lines (a ';' inside a comment is inert) and
-                        # stopping before any trailing inline comment.
+                        # lines (a ';' inside a comment is inert) and the
+                        # second equation's own tag lines (``[name='...']``),
+                        # and stopping before any trailing inline comment.
                         stripped_src_lines = _strip_non_macro_comments(
                             model.text
                         ).split("\n")
                         prev_line_idx = split_pos.line - 1
-                        while (
-                            prev_line_idx > eq.range.start.line
-                            and not stripped_src_lines[prev_line_idx].strip()
+                        while prev_line_idx > eq.range.start.line and re.fullmatch(
+                            r"\s*(?:\[[^\]]*\]\s*)*",
+                            stripped_src_lines[prev_line_idx],
                         ):
                             prev_line_idx -= 1
+                        semicolon_line = prev_line_idx
                         prev_char = len(stripped_src_lines[prev_line_idx].rstrip())
                         fix = TextEdit(
                             start_line=prev_line_idx,
@@ -3943,7 +3956,13 @@ def _check_merged_equations(model: ParsedModel) -> List[Diagnostic]:
                 "Equation appears to contain multiple equations merged "
                 "due to a missing semicolon."
             )
-            if split_var:
+            if split_var and semicolon_line is not None:
+                msg += (
+                    f" It looks like '{split_var} = ...' should be a "
+                    f"separate equation. Fix: add ';' at the end of line "
+                    f"{semicolon_line + 1}."
+                )
+            elif split_var:
                 msg += (
                     f" It looks like '{split_var} = ...' should be a "
                     f"separate equation. Fix: add ';' before '{split_var}'."
@@ -3951,9 +3970,19 @@ def _check_merged_equations(model: ParsedModel) -> List[Diagnostic]:
             else:
                 msg += " Fix: add ';' between the two equations."
 
+            # Report from the first code line, not from a leading equation
+            # tag line, so the line number points at the equation itself.
+            diag_range = eq.range
+            code_rel = len(masked_segment) - len(masked_segment.lstrip())
+            if 0 < code_rel < len(masked_segment):
+                diag_range = SourceRange(
+                    _offset_to_position_local(model.text, source_start + code_rel),
+                    eq.range.end,
+                )
+
             diagnostics.append(
                 Diagnostic(
-                    range=eq.range,
+                    range=diag_range,
                     severity=Severity.ERROR,
                     message=msg,
                     code="E001",

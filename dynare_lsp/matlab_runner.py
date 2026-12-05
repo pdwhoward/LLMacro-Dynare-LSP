@@ -163,6 +163,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
 # MATLAB / Dynare discovery (explicit + overridable)
 # ---------------------------------------------------------------------------
 
+
 def find_matlab(matlab_path: Optional[str] = None) -> Optional[str]:
     """Locate a MATLAB executable.
 
@@ -208,16 +209,20 @@ def find_matlab(matlab_path: Optional[str] = None) -> Optional[str]:
         system = platform.system()
         patterns: List[str] = []
         if system == "Darwin":
-            patterns.extend([
-                "/Applications/MATLAB_R*.app/bin/matlab",
-                "/Applications/MATLAB*.app/bin/matlab",
-            ])
+            patterns.extend(
+                [
+                    "/Applications/MATLAB_R*.app/bin/matlab",
+                    "/Applications/MATLAB*.app/bin/matlab",
+                ]
+            )
         elif system == "Linux":
-            patterns.extend([
-                "/usr/local/MATLAB/R*/bin/matlab",
-                "/opt/MATLAB/R*/bin/matlab",
-                "/usr/lib/matlab/bin/matlab",
-            ])
+            patterns.extend(
+                [
+                    "/usr/local/MATLAB/R*/bin/matlab",
+                    "/opt/MATLAB/R*/bin/matlab",
+                    "/usr/lib/matlab/bin/matlab",
+                ]
+            )
         for candidate in sorted(
             [path for pattern in patterns for path in glob.glob(pattern)],
             reverse=True,
@@ -261,25 +266,29 @@ def find_dynare(dynare_path: Optional[str] = None) -> Optional[str]:
     else:
         system = platform.system()
         if system == "Linux":
-            candidates.extend([
-                "/usr/share/dynare",
-                "/usr/local/share/dynare",
-                "/usr/lib/dynare",
-                "/usr/lib64/dynare",
-                "/usr/local/lib/dynare",
-            ])
+            candidates.extend(
+                [
+                    "/usr/share/dynare",
+                    "/usr/local/share/dynare",
+                    "/usr/lib/dynare",
+                    "/usr/lib64/dynare",
+                    "/usr/local/lib/dynare",
+                ]
+            )
             candidates.extend(dynare_versioned_install_roots("/opt/dynare"))
         elif system == "Darwin":
             # The macOS package installs to /Applications/Dynare/<x.y-arch>/
             # (matlab/ inside); several versions can coexist.
             candidates.extend(dynare_versioned_install_roots("/Applications/Dynare"))
-            candidates.extend([
-                "/Applications/Dynare.app/Contents/Resources/dynare",
-                "/Applications/Dynare.app/Contents/Resources",
-                "/Applications/Dynare",
-                "/opt/homebrew/share/dynare",
-                "/usr/local/share/dynare",
-            ])
+            candidates.extend(
+                [
+                    "/Applications/Dynare.app/Contents/Resources/dynare",
+                    "/Applications/Dynare.app/Contents/Resources",
+                    "/Applications/Dynare",
+                    "/opt/homebrew/share/dynare",
+                    "/usr/local/share/dynare",
+                ]
+            )
 
     for candidate in candidates:
         resolved = _resolve_dynare_matlab_dir(candidate)
@@ -314,6 +323,7 @@ def _resolve_dynare_matlab_dir(path: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # Result shaping
 # ---------------------------------------------------------------------------
+
 
 def _bk_unavailable(message: str) -> Dict[str, Any]:
     return {
@@ -379,8 +389,7 @@ def _shape_from_record(rec: Any, raw_log: str) -> Dict[str, Any]:
     if success:
         if not names_are_arrays:
             malformed_message = (
-                "Malformed Dynare record: steady-state names and values "
-                "must be arrays."
+                "Malformed Dynare record: steady-state names and values must be arrays."
             )
         elif len(names) != len(values):
             malformed_message = (
@@ -421,8 +430,7 @@ def _shape_from_record(rec: Any, raw_log: str) -> Dict[str, Any]:
     elif bk_ok is False:
         if n_explosive is None or n_forward is None:
             bk_message = (
-                "Blanchard-Kahn condition not satisfied: "
-                "count details unavailable."
+                "Blanchard-Kahn condition not satisfied: count details unavailable."
             )
         else:
             bk_message = (
@@ -440,6 +448,15 @@ def _shape_from_record(rec: Any, raw_log: str) -> Dict[str, Any]:
         bk_satisfied = None
         bk_message = "Blanchard-Kahn verdict unavailable."
 
+    # Dynare's solver code (stoch_simul's info(1)). Under ``noprint`` Dynare
+    # returns silently when it is nonzero, so ``success`` alone does not mean
+    # the model solved. ``solved`` requires a clean run, info(1) == 0 when the
+    # driver set it, and a satisfied Blanchard-Kahn rank condition.
+    dynare_info = _opt_int(rec.get("info"))
+    solved = (
+        success and bk_satisfied is True and (dynare_info is None or dynare_info == 0)
+    )
+
     # Errors: surface Dynare's own message verbatim when the run failed.
     errors: List[str] = []
     error_raw = rec.get("error")
@@ -453,8 +470,10 @@ def _shape_from_record(rec: Any, raw_log: str) -> Dict[str, Any]:
     elif not success and status not in ("success",):
         errors.append(f"Dynare run did not succeed (status: {status}).")
 
-    return {
+    shaped: Dict[str, Any] = {
         "success": success,
+        "solved": solved,
+        "dynare_info": dynare_info,
         "matlab_available": True,
         "dynare_available": status != "no_dynare",
         "status": status,
@@ -469,6 +488,9 @@ def _shape_from_record(rec: Any, raw_log: str) -> Dict[str, Any]:
         "errors": errors,
         "raw_log": raw_log,
     }
+    if isinstance(rec.get("solution"), dict):
+        shaped["solution"] = rec["solution"]
+    return shaped
 
 
 def _opt_int(value: Any) -> Optional[int]:
@@ -490,6 +512,7 @@ def _opt_int(value: Any) -> Optional[int]:
 # ---------------------------------------------------------------------------
 # Run one model
 # ---------------------------------------------------------------------------
+
 
 def _workspace_relative_path(
     fname: str,

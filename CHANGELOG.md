@@ -4,6 +4,24 @@ All notable user-facing changes to the Dynare LSP (Python package, VS Code
 extension, and Claude Code plugin) are recorded here. Versions follow the
 shared package/extension/plugin version.
 
+## 0.5.3 - 2026-12
+
+### Fixed
+
+- **Missing `end;` hint stops before commands.** When a block lacks its
+  `end;`, the suggested place for it now ends before the first computing
+  command after the block's last statement (`resid;`, `steady;`,
+  `stoch_simul(...);` and the like), whether or not another block follows.
+  Before, it ran to the next block or the end of the file, so following it
+  put those commands inside the block.
+- **Duplicate equations stay reported.** The duplicate-equation error (E050)
+  is kept when the Dynare preprocessor accepts the file, as the
+  equation-count error (E010) already was; the preprocessor accepts a
+  duplicated equation, so the error used to disappear.
+- **Missing semicolon between equations.** The merged-equation hint (E001)
+  names the line that lacks the `;` and the next equation's left-hand side,
+  instead of pointing at an equation tag line.
+
 ## 0.5.2 - 2026-12
 
 ### Fixed

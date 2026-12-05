@@ -23,6 +23,7 @@ r.n_explosive  = [];
 r.nstatic = []; r.npred = []; r.nboth = []; r.nfwrd = [];
 r.bk_rank_ok = [];
 r.has_dr = false;
+r.info = [];
 
 try
     if nargin >= 3 && ~isempty(dynare_root) && exist(dynare_root, 'dir')
@@ -34,10 +35,19 @@ try
         quit('force');
     end
 
+    oracle_dir = fileparts(mfilename('fullpath'));
+    if ~isempty(oracle_dir) && exist(oracle_dir, 'dir')
+        addpath(oracle_dir);
+    end
+
     [mdir, mname] = fileparts(model_path);
     if isempty(mdir); mdir = pwd; end
     old = cd(mdir);
     restore = onCleanup(@() cd(old)); %#ok<NASGU>
+    try
+        evalin('base', 'clear info');
+    catch
+    end
 
     % Run the model. evalc suppresses (and discards) Dynare's console output
     % so the batch stdout stays clean; errors still propagate to catch.
@@ -70,7 +80,7 @@ try
     % --- steady state ---
     try
         if ~isempty(oo_) && isstruct(oo_) && isfield(oo_, 'steady_state')
-            r.steady_state = local_finite_cell(oo_.steady_state);
+            r.steady_state = llmacro_finite_cell(oo_.steady_state);
         end
     catch
     end
@@ -81,7 +91,7 @@ try
                 && isstruct(oo_.dr) && isfield(oo_.dr, 'eigval')
             ev = oo_.dr.eigval;
             absev = abs(ev(:)');
-            r.eigval_abs  = local_finite_cell(absev);
+            r.eigval_abs  = llmacro_finite_cell(absev);
             r.n_explosive = sum(absev > 1 + 1e-6);   % Inf counts as explosive
             r.has_dr = true;
             if ~isempty(r.nfwrd) && ~isempty(r.nboth)
@@ -89,6 +99,78 @@ try
             end
         end
     catch
+    end
+
+    % --- Dynare's solver code (stoch_simul's info(1); 0 = solved) ---
+    % Under noprint, stoch_simul returns silently when info(1) is nonzero.
+    try
+        if evalin('base', 'exist(''info'', ''var'') == 1')
+            iv = evalin('base', 'info');
+            if isnumeric(iv) && ~isempty(iv)
+                r.info = double(iv(1));
+            end
+        end
+    catch
+    end
+
+    % info(1) = 7: retry once at qz_zero_threshold = 1e-10, as the session
+    % runner does (dynare_session_server.m, fix check 4, 2026-12-04).
+    if isequal(r.info, 7)
+        try
+            if ~isfield(options_, 'qz_zero_threshold') || options_.qz_zero_threshold > 1e-10
+                opts = options_;
+                opts.qz_zero_threshold = 1e-10;
+                if ~isfield(opts, 'qz_criterium') || isempty(opts.qz_criterium)
+                    opts.qz_criterium = 1 + 1e-6;
+                end
+                exo_det = [];
+                if isfield(oo_, 'exo_det_steady_state'); exo_det = oo_.exo_det_steady_state(:); end
+                ys = oo_.steady_state;
+                if isfield(oo_, 'dr') && isstruct(oo_.dr) && isfield(oo_.dr, 'ys') ...
+                        && numel(oo_.dr.ys) == M_.endo_nbr && isreal(oo_.dr.ys) && all(isfinite(oo_.dr.ys))
+                    ys = oo_.dr.ys;
+                end
+                % A singular system stays unsolved (fix check 5).
+                ok = isequal(llmacro_full_rank(M_, options_, ys, [oo_.exo_steady_state(:); exo_det]), true);
+                iv2 = 7;
+                if ok
+                    lastwarn('', '');
+                    [dr2, iv2] = resol(0, M_, opts, oo_.dr, ys, oo_.exo_steady_state, exo_det);
+                end
+                if ok && iv2(1) == 0 && llmacro_clean_solve(dr2, M_)
+                    r.info = 0;
+                    r.qz_retry = true;
+                    absev = abs(dr2.eigval(:)');
+                    r.eigval_abs  = llmacro_finite_cell(absev);
+                    r.n_explosive = sum(absev > 1 + 1e-6);
+                    r.has_dr = true;
+                    if ~isempty(r.nfwrd) && ~isempty(r.nboth)
+                        r.bk_rank_ok = (r.n_explosive == (r.nfwrd + r.nboth));
+                    end
+                end
+            end
+        catch
+        end
+    end
+
+    % A singular system can still return info 0: it is not solved, as in
+    % the session runner (dynare_session_server.m, fix check 6).
+    if isequal(r.info, 0)
+        try
+            exo_det = [];
+            if isfield(oo_, 'exo_det_steady_state'); exo_det = oo_.exo_det_steady_state(:); end
+            ys = oo_.steady_state;
+            if isfield(oo_, 'dr') && isstruct(oo_.dr) && isfield(oo_.dr, 'ys') ...
+                    && numel(oo_.dr.ys) == M_.endo_nbr && isreal(oo_.dr.ys) && all(isfinite(oo_.dr.ys))
+                ys = oo_.dr.ys;
+            end
+            r.singular = isequal(llmacro_full_rank(M_, options_, ys, ...
+                [oo_.exo_steady_state(:); exo_det]), false);
+            if r.singular
+                r.info = 7;
+            end
+        catch
+        end
     end
 
 catch ME2
@@ -121,17 +203,5 @@ end
 function s = local_trim(s, n)
 if ischar(s) && numel(s) > n
     s = s(1:n);
-end
-end
-
-
-function c = local_finite_cell(v)
-% Numeric vector -> cell row; non-finite entries become [] (JSON null).
-v = double(v(:)');
-c = num2cell(v);
-for i = 1:numel(c)
-    if ~isfinite(c{i})
-        c{i} = [];
-    end
 end
 end

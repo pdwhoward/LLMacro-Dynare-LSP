@@ -39,6 +39,21 @@ from . import matlab_runner as mr
 _SERVER_M = mr.runner_dir() / "dynare_session_server.m"
 
 
+def _load_result_with_retry(path: Path, attempts: int = 10, wait: float = 0.2):
+    """Read a result file, retrying while another process holds it.
+
+    Windows (a virus scanner, the indexer, MATLAB's own move) can lock the
+    file for a moment after it appears.
+    """
+    for attempt in range(attempts):
+        try:
+            return mr.load_result_json(path)
+        except (OSError, ValueError):
+            if attempt == attempts - 1:
+                raise
+            time.sleep(wait)
+
+
 class DynareSession:
     """A reused MATLAB+Dynare process driven through a work directory."""
 
@@ -72,11 +87,7 @@ class DynareSession:
 
         # A prior process may have crashed between runs.  Dispose its log and
         # workspace before assigning replacement state so neither is leaked.
-        if (
-            self.proc is not None
-            or self.workdir is not None
-            or self._logf is not None
-        ):
+        if self.proc is not None or self.workdir is not None or self._logf is not None:
             self.close()
 
         matlab = self._matlab
@@ -96,7 +107,8 @@ class DynareSession:
             self._cleanup()
             return False
         cmd = [
-            matlab, "-batch",
+            matlab,
+            "-batch",
             "dynare_session_server({},{})".format(
                 mr._matlab_char_literal(self.workdir.as_posix()),
                 mr._matlab_char_literal(Path(dynare).as_posix()),
@@ -104,8 +116,11 @@ class DynareSession:
         ]
         try:
             self.proc = subprocess.Popen(
-                cmd, cwd=str(_SERVER_M.parent), stdin=subprocess.DEVNULL,
-                stdout=self._logf, stderr=subprocess.STDOUT,
+                cmd,
+                cwd=str(_SERVER_M.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=self._logf,
+                stderr=subprocess.STDOUT,
                 **mr._matlab_popen_kwargs(),
             )
         except OSError:
@@ -134,21 +149,27 @@ class DynareSession:
         timeout: int = 180,
         active_file: Optional[str] = None,
         files: Optional[Dict[str, str]] = None,
+        solution: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Run one ``.mod`` in the live session; return the verdict dict.
 
         Same contract as ``matlab_runner.run_dynare_matlab``.  Restarts the
-        session on a hang so subsequent runs stay clean.
+        session on a hang so subsequent runs stay clean.  ``solution`` (see
+        ``oracle/dump_dynare_solution.m``) asks the server to re-solve a model
+        that ran and return its steady state and decision rules by name.
         """
         if not self._alive() and not self.start():
             return mr._unavailable(
-                "MATLAB session unavailable.", matlab_available=bool(self._matlab),
+                "MATLAB session unavailable.",
+                matlab_available=bool(self._matlab),
             )
         if self.workdir is None:
             message = "MATLAB session work directory unavailable."
             return {
-                "success": False, "matlab_available": bool(self._matlab),
-                "dynare_available": bool(self._dynare), "status": "harness_error",
+                "success": False,
+                "matlab_available": bool(self._matlab),
+                "dynare_available": bool(self._dynare),
+                "status": "harness_error",
                 "steady_state": {},
                 "blanchard_kahn": mr._bk_unavailable(message),
                 "errors": [message],
@@ -176,11 +197,13 @@ class DynareSession:
         out_path = self.workdir / f"{jid}.out"
         job_tmp = self.workdir / f"{jid}.job.tmp"
         job_path = self.workdir / f"{jid}.job"
-        job_tmp.write_text(
-            json.dumps({"mod": mod_path.as_posix(), "out": out_path.as_posix()}),
-            encoding="utf-8",
-        )
-        job_tmp.rename(job_path)  # atomic publish so the server never reads a partial job
+        job: Dict[str, Any] = {"mod": mod_path.as_posix(), "out": out_path.as_posix()}
+        if solution is not None:
+            job["solution"] = solution
+        job_tmp.write_text(json.dumps(job), encoding="utf-8")
+        job_tmp.rename(
+            job_path
+        )  # atomic publish so the server never reads a partial job
 
         deadline = time.monotonic() + max(timeout, 0)
         while time.monotonic() < deadline:
@@ -191,7 +214,7 @@ class DynareSession:
                 if time.monotonic() >= deadline:
                     break
                 try:
-                    rec = mr.load_result_json(out_path)
+                    rec = _load_result_with_retry(out_path)
                 except (OSError, ValueError) as exc:
                     # ValueError covers JSONDecodeError and UnicodeDecodeError.
                     self._cleanup_job(jid, mod_path, out_path, job_dir)
@@ -216,8 +239,10 @@ class DynareSession:
                 raw_log = self._tail_log()
                 self.close()
                 return {
-                    "success": False, "matlab_available": True,
-                    "dynare_available": True, "status": "matlab_crash",
+                    "success": False,
+                    "matlab_available": True,
+                    "dynare_available": True,
+                    "status": "matlab_crash",
                     "steady_state": {},
                     "blanchard_kahn": mr._bk_unavailable("session died"),
                     "errors": [message],
@@ -233,8 +258,11 @@ class DynareSession:
         restart_note = "session restarted" if restarted else "session restart failed"
         message = f"Model run timed out after {timeout}s ({restart_note})."
         return {
-            "success": False, "matlab_available": True, "dynare_available": True,
-            "status": "timeout", "steady_state": {},
+            "success": False,
+            "matlab_available": True,
+            "dynare_available": True,
+            "status": "timeout",
+            "steady_state": {},
             "blanchard_kahn": mr._bk_unavailable(f"timed out after {timeout}s"),
             "errors": [message],
             "raw_log": raw_log,
@@ -288,7 +316,8 @@ class DynareSession:
                 pass
         try:
             return (workdir / "session.log").read_text(
-                encoding="utf-8", errors="replace")[-2000:]
+                encoding="utf-8", errors="replace"
+            )[-2000:]
         except OSError:
             return ""
 

@@ -2805,6 +2805,20 @@ def _parse_policy_constructs(stripped: str, text: str, model: "ParsedModel") -> 
 # ---------------------------------------------------------------------------
 
 
+def _command_statement(stmt: str) -> Optional[str]:
+    """The command a statement runs ('resid', 'stoch_simul', ...), else None.
+
+    A statement is a command when its first word is a Dynare computing command
+    and that word is not the left-hand side of an equation or assignment, so a
+    model variable that happens to be named 'check' still counts as an equation.
+    """
+    first_word_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*(=)?", stmt)
+    if not first_word_m or first_word_m.group(2):
+        return None
+    word = first_word_m.group(1)
+    return word if word.lower() in _DYNARE_COMMANDS else None
+
+
 def _detect_unmatched_blocks(stripped: str, text: str) -> List[Tuple]:
     """Detect block keywords (model, initval, …) without matching ``end;``."""
     errors: List[Tuple] = []
@@ -2868,39 +2882,52 @@ def _detect_unmatched_blocks(stripped: str, text: str) -> List[Tuple]:
                     remaining[: next_block.start()] if next_block else remaining
                 )
                 last_eq_line = None
+                # A computing command ('resid;', 'steady;', 'stoch_simul(...);')
+                # cannot sit inside a block, so the block must close before the
+                # first command after its last statement, whether or not another
+                # block follows (DYN-206: 'before shocks;' would have trapped
+                # 'resid;' and 'steady;' inside the model block).
+                first_cmd = None
                 # Split on ; and find the last part that looks like an equation
                 stmts = body_before_next.split(";")
                 cumulative = 0
                 for stmt in stmts:
+                    stmt_start = cumulative
                     stmt_stripped = stmt.strip()
                     cumulative += len(stmt) + 1  # +1 for ;
                     if not stmt_stripped or not re.search(r"[A-Za-z]", stmt_stripped):
                         continue
-                    first_word_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", stmt_stripped)
-                    if (
-                        first_word_m
-                        and first_word_m.group(1).lower() in _DYNARE_COMMANDS
-                    ):
+                    command = _command_statement(stmt_stripped)
+                    if command:
+                        if first_cmd is None:
+                            lead = len(stmt) - len(stmt.lstrip())
+                            first_cmd = (m.end() + stmt_start + lead, command)
                         continue
                     # This looks like a real equation/statement
                     semi_offset = m.end() + cumulative - 1  # position of ;
                     last_eq_line = _offset_to_position(text, semi_offset).line + 1
+                    first_cmd = None
+                before = f"'{next_block_label};'" if next_block_label else None
+                if first_cmd is not None:
+                    insert_offset = first_cmd[0]
+                    insert_line = _offset_to_position(text, insert_offset).line + 1
+                    before = f"the '{first_cmd[1]}' command"
 
                 # Also report which line the block starts
                 start_line = _offset_to_position(text, m.start()).line + 1
 
                 # Build a precise, actionable message
-                if next_block_label and last_eq_line:
+                if before and last_eq_line:
                     msg = (
                         f"Missing 'end;' for '{kw}' block (line {start_line}). "
                         f"Fix: add a new line containing only 'end;' between "
-                        f"line {last_eq_line} and line {insert_line} (before '{next_block_label};')."
+                        f"line {last_eq_line} and line {insert_line} (before {before})."
                     )
-                elif next_block_label:
+                elif before:
                     msg = (
                         f"Missing 'end;' for '{kw}' block (line {start_line}). "
                         f"Fix: add a new line containing only 'end;' before "
-                        f"'{next_block_label};' on line {insert_line}."
+                        f"{before} on line {insert_line}."
                     )
                 else:
                     msg = (
